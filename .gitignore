@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+*.so
+*.o
+*.a
+*.ptx
+*.cubin
+slurm-*.out
+results/
+.DS_Store

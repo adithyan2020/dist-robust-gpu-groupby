@@ -1,0 +1,25 @@
+name: Distribution-Robust GPU Group-By CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-oracle-and-coevolution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile C++17 Bit-Exact CPU Oracle
+        run: |
+          g++ -O3 -std=c++17 -Wall -Wextra -shared -fPIC             kernels/cpu_oracle/cpu_oracle.cpp             -o kernels/cpu_oracle/libcpu_oracle.so
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Run unit tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v

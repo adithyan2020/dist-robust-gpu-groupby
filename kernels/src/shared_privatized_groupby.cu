@@ -3,6 +3,8 @@
 
 namespace groupby {
 
+// Family 3: Block-Privatized Shared-Memory Hash Table with bounded linear probing
+// and direct global overflow spill. Ideal for low-to-medium cardinality and heavy skew.
 __global__ void shared_privatized_groupby_kernel(
     const int64_t* __restrict__ keys,
     const int64_t* __restrict__ values,
@@ -17,6 +19,8 @@ __global__ void shared_privatized_groupby_kernel(
     for (uint32_t idx = threadIdx.x; idx < shared_capacity; idx += blockDim.x) {
         smem_table[idx].key = EMPTY_KEY;
         smem_table[idx].sum = 0;
+        smem_table[idx].min_val = MIN_SENTINEL;
+        smem_table[idx].max_val = MAX_SENTINEL;
         smem_table[idx].count = 0;
     }
     __syncthreads();
@@ -30,6 +34,7 @@ __global__ void shared_privatized_groupby_kernel(
         uint32_t slot = static_cast<uint32_t>(splitmix64_hash(static_cast<uint64_t>(k), hash_seed)) & shared_mask;
 
         bool inserted = false;
+        #pragma unroll
         for (uint32_t probe = 0; probe < 8U; ++probe) {
             uint32_t pos = (slot + probe) & shared_mask;
             long long prev = atomicCAS(
@@ -39,51 +44,34 @@ __global__ void shared_privatized_groupby_kernel(
             if (prev == EMPTY_KEY || prev == k) {
                 atomicAddI64(reinterpret_cast<long long*>(&smem_table[pos].sum), v);
                 atomicAddU64(reinterpret_cast<unsigned long long*>(&smem_table[pos].count), 1ULL);
+                atomicMinI64(&smem_table[pos].min_val, v);
+                atomicMaxI64(&smem_table[pos].max_val, v);
                 inserted = true;
                 break;
             }
         }
 
-        // Spill overflow keys directly to the global hash table.
         if (!inserted) {
-            uint32_t gslot = static_cast<uint32_t>(splitmix64_hash(static_cast<uint64_t>(k), hash_seed)) & global_mask;
-            while (true) {
-                long long prev = atomicCAS(
-                    reinterpret_cast<unsigned long long*>(&global_table[gslot].key),
-                    static_cast<unsigned long long>(EMPTY_KEY),
-                    static_cast<unsigned long long>(k));
-                if (prev == EMPTY_KEY || prev == k) {
-                    atomicAddI64(reinterpret_cast<long long*>(&global_table[gslot].sum), v);
-                    atomicAddU64(reinterpret_cast<unsigned long long*>(&global_table[gslot].count), 1ULL);
-                    break;
-                }
-                gslot = (gslot + 1U) & global_mask;
-            }
+            global_table_insert(global_table, global_mask, hash_seed, k, v, v, v, 1ULL);
         }
     }
     __syncthreads();
 
-    // Flush block-privatized aggregates once per block into global memory.
+    // Flush privatized block aggregates once per populated shared-memory slot.
     for (uint32_t idx = threadIdx.x; idx < shared_capacity; idx += blockDim.x) {
         int64_t k = smem_table[idx].key;
         if (k == EMPTY_KEY) {
             continue;
         }
-        int64_t s = smem_table[idx].sum;
-        uint64_t c = smem_table[idx].count;
-        uint32_t gslot = static_cast<uint32_t>(splitmix64_hash(static_cast<uint64_t>(k), hash_seed)) & global_mask;
-        while (true) {
-            long long prev = atomicCAS(
-                reinterpret_cast<unsigned long long*>(&global_table[gslot].key),
-                static_cast<unsigned long long>(EMPTY_KEY),
-                static_cast<unsigned long long>(k));
-            if (prev == EMPTY_KEY || prev == k) {
-                atomicAddI64(reinterpret_cast<long long*>(&global_table[gslot].sum), s);
-                atomicAddU64(reinterpret_cast<unsigned long long*>(&global_table[gslot].count), c);
-                break;
-            }
-            gslot = (gslot + 1U) & global_mask;
-        }
+        global_table_insert(
+            global_table,
+            global_mask,
+            hash_seed,
+            k,
+            smem_table[idx].sum,
+            smem_table[idx].min_val,
+            smem_table[idx].max_val,
+            smem_table[idx].count);
     }
 }
 

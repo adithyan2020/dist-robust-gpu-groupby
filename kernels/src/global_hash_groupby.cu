@@ -3,6 +3,9 @@
 
 namespace groupby {
 
+// Family 1: Baseline global open-addressing hash Group-By.
+// Near peak HBM throughput on uniform high-cardinality keys, but degrades rapidly
+// under heavy-hitter atomic contention or non-avalanche hash collisions.
 __global__ void global_hash_groupby_kernel(
     const int64_t* __restrict__ keys,
     const int64_t* __restrict__ values,
@@ -16,41 +19,7 @@ __global__ void global_hash_groupby_kernel(
     for (int64_t i = tid; i < num_rows; i += stride) {
         int64_t k = keys[i];
         int64_t v = values[i];
-
-        // Warp-level match aggregation collapses identical keys before global atomics.
-        unsigned active_mask = __activemask();
-        unsigned peer_mask = __match_any_sync(active_mask, k);
-        int leader = __ffs(peer_mask) - 1;
-        int lane = threadIdx.x & 31;
-
-        int64_t agg_sum = v;
-        uint64_t agg_cnt = 1ULL;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            int64_t other_sum = __shfl_down_sync(peer_mask, agg_sum, offset);
-            uint64_t other_cnt = __shfl_down_sync(peer_mask, agg_cnt, offset);
-            if (((lane + offset) < 32) && ((peer_mask >> (lane + offset)) & 1U)) {
-                agg_sum += other_sum;
-                agg_cnt += other_cnt;
-            }
-        }
-
-        if (lane != leader) {
-            continue;
-        }
-
-        uint32_t slot = static_cast<uint32_t>(splitmix64_hash(static_cast<uint64_t>(k), hash_seed)) & capacity_mask;
-        while (true) {
-            long long prev = atomicCAS(
-                reinterpret_cast<unsigned long long*>(&table[slot].key),
-                static_cast<unsigned long long>(EMPTY_KEY),
-                static_cast<unsigned long long>(k));
-            if (prev == EMPTY_KEY || prev == k) {
-                atomicAddI64(reinterpret_cast<long long*>(&table[slot].sum), agg_sum);
-                atomicAddU64(reinterpret_cast<unsigned long long*>(&table[slot].count), agg_cnt);
-                break;
-            }
-            slot = (slot + 1U) & capacity_mask;
-        }
+        global_table_insert(table, capacity_mask, hash_seed, k, v, v, v, 1ULL);
     }
 }
 

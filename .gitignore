@@ -2,11 +2,13 @@ __pycache__/
 *.py[cod]
 .venv/
 build/
+artifacts/
+logs/
 *.so
 *.o
 *.a
 *.ptx
 *.cubin
+oracle_selftest
 slurm-*.out
-results/
 .DS_Store

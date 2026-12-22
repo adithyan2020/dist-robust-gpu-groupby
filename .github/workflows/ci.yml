@@ -7,19 +7,29 @@ on:
     branches: [main]
 
 jobs:
-  cpu-oracle-and-coevolution:
+  oracle-coevolution-and-dispatcher:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Compile C++17 Bit-Exact CPU Oracle
+      - name: Compile C++17 Bit-Exact CPU Oracle & Run Self-Test
         run: |
           g++ -O3 -std=c++17 -Wall -Wextra -shared -fPIC             kernels/cpu_oracle/cpu_oracle.cpp             -o kernels/cpu_oracle/libcpu_oracle.so
+          g++ -O3 -std=c++17 -Wall -Wextra             kernels/cpu_oracle/oracle_selftest.cpp kernels/cpu_oracle/cpu_oracle.cpp             -o oracle_selftest
+          ./oracle_selftest
       - name: Install Python dependencies
         run: pip install -r requirements.txt
-      - name: Run unit tests
+      - name: Static CUDA Kernel Analysis & Unit Tests
         env:
           PYTHONPATH: src
-        run: python -m unittest discover -s tests -v
+        run: |
+          python3 scripts/verify_cuda_kernels.py
+          python3 -m unittest discover -s tests -v
+      - name: Run Minimax Co-Evolution & Ablation Study
+        env:
+          PYTHONPATH: src
+        run: |
+          python3 scripts/run_coevolution.py --rounds 4 --num-rows 20000 --gpu-profile a100
+          python3 scripts/ablation_study.py --num-rows 15000 --gpu-profile a100

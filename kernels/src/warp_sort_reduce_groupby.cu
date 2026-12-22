@@ -3,8 +3,8 @@
 
 namespace groupby {
 
-// Warp-level bitonic sort followed by segmented run-length reduction.
-// Immune to hash-collision attacks and ideal for clustered or adversarial key streams.
+// Family 4: Collision-Immune Warp Bitonic Sort + Segmented Run-Length Reduction.
+// Immune to adversarial hash-collision streams and exploits pre-clustered or sorted runs.
 __device__ inline void warp_bitonic_sort(int64_t& key, int64_t& val, int lane) {
     for (int size = 2; size <= 32; size <<= 1) {
         bool dir = ((lane & size) == 0);
@@ -12,8 +12,9 @@ __device__ inline void warp_bitonic_sort(int64_t& key, int64_t& val, int lane) {
             int partner = lane ^ stride;
             int64_t other_key = __shfl_xor_sync(0xffffffffU, key, stride);
             int64_t other_val = __shfl_xor_sync(0xffffffffU, val, stride);
-            bool swap = (partner > lane) ? (dir ? (key > other_key) : (key < other_key))
-                                         : (dir ? (key < other_key) : (key > other_key));
+            bool swap = (partner > lane)
+                            ? (dir ? (key > other_key) : (key < other_key))
+                            : (dir ? (key < other_key) : (key > other_key));
             if (swap) {
                 key = other_key;
                 val = other_val;
@@ -36,42 +37,36 @@ __global__ void warp_sort_reduce_groupby_kernel(
     for (int64_t base = (tid - lane); base < num_rows; base += stride) {
         int64_t idx = base + lane;
         bool valid = (idx < num_rows);
-        int64_t k = valid ? keys[idx] : INT64_MAX;
+        int64_t k = valid ? keys[idx] : std::numeric_limits<int64_t>::max();
         int64_t v = valid ? values[idx] : 0;
 
         warp_bitonic_sort(k, v, lane);
 
         int64_t prev_k = __shfl_up_sync(0xffffffffU, k, 1);
         bool is_head = (lane == 0) || (k != prev_k);
-        unsigned head_mask = __ballot_sync(0xffffffffU, is_head);
 
         int64_t run_sum = v;
+        int64_t run_min = valid ? v : MIN_SENTINEL;
+        int64_t run_max = valid ? v : MAX_SENTINEL;
         uint64_t run_cnt = valid ? 1ULL : 0ULL;
 
         for (int offset = 1; offset < 32; offset <<= 1) {
             int64_t next_k = __shfl_down_sync(0xffffffffU, k, offset);
             int64_t next_sum = __shfl_down_sync(0xffffffffU, run_sum, offset);
+            int64_t next_min = __shfl_down_sync(0xffffffffU, run_min, offset);
+            int64_t next_max = __shfl_down_sync(0xffffffffU, run_max, offset);
             uint64_t next_cnt = __shfl_down_sync(0xffffffffU, run_cnt, offset);
             if ((lane + offset < 32) && (next_k == k)) {
                 run_sum += next_sum;
+                if (next_min < run_min) run_min = next_min;
+                if (next_max > run_max) run_max = next_max;
                 run_cnt += next_cnt;
             }
         }
 
-        if (is_head && valid && (head_mask != 0U)) {
-            uint32_t gslot = static_cast<uint32_t>(splitmix64_hash(static_cast<uint64_t>(k), hash_seed)) & global_mask;
-            while (true) {
-                long long prev = atomicCAS(
-                    reinterpret_cast<unsigned long long*>(&global_table[gslot].key),
-                    static_cast<unsigned long long>(EMPTY_KEY),
-                    static_cast<unsigned long long>(k));
-                if (prev == EMPTY_KEY || prev == k) {
-                    atomicAddI64(reinterpret_cast<long long*>(&global_table[gslot].sum), run_sum);
-                    atomicAddU64(reinterpret_cast<unsigned long long*>(&global_table[gslot].count), run_cnt);
-                    break;
-                }
-                gslot = (gslot + 1U) & global_mask;
-            }
+        if (is_head && valid && run_cnt > 0ULL) {
+            global_table_insert(
+                global_table, global_mask, hash_seed, k, run_sum, run_min, run_max, run_cnt);
         }
     }
 }
